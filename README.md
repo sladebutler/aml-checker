@@ -1,6 +1,6 @@
 # AML Checker
 
-A TypeScript proxy service for AML document checking with Microsoft Presidio PII redaction. Documents are redacted before being sent to Claude for analysis.
+A TypeScript proxy service for NZ AML/CFT document checking. Documents are uploaded to the Anthropic Files API and passed to Claude for analysis — the proxy never writes files to disk.
 
 ## Prerequisites
 
@@ -25,7 +25,7 @@ mkdir -p skills
 podman-compose up --build
 ```
 
-All three containers start: `proxy`, `presidio-analyzer`, and `presidio-image-redactor`.
+Starts the proxy container on port 3000.
 
 ## Test
 
@@ -38,13 +38,7 @@ curl http://localhost:3000/health
 Expected:
 
 ```json
-{
-  "status": "ok",
-  "services": {
-    "presidio_analyzer": "ok",
-    "presidio_image_redactor": "ok"
-  }
-}
+{ "status": "ok" }
 ```
 
 ### Submit documents
@@ -53,24 +47,11 @@ Expected:
 curl -X POST http://localhost:3000/v1/analyse \
   -H "X-API-Key: your-key" \
   -F "submission_id=test-001" \
-  -F "entity_type=individual" \
   -F 'submitted_at=2026-04-26T00:00:00Z' \
-  -F "files[]=@/path/to/passport.pdf" \
-  -F "files[]=@/path/to/bank-statement.pdf"
+  -F 'entities=[{"entity_id":"p1","entity_type":"individual"}]' \
+  -F "files[p1][]=@/path/to/passport.pdf" \
+  -F "files[p1][]=@/path/to/bank-statement.pdf"
 ```
-
-## Run without Presidio (passthrough mode)
-
-Set `PRESIDIO_ENABLED=false` in `.env` and start only the proxy:
-
-```bash
-# In .env:
-# PRESIDIO_ENABLED=false
-
-podman-compose up proxy --build
-```
-
-In this mode, files are passed to Claude unredacted. Useful for local development and testing without the Presidio sidecars running.
 
 ## Stop
 
@@ -88,6 +69,8 @@ All requests to `/v1/analyse` require the header:
 X-API-Key: <your API_KEY value>
 ```
 
+If `API_KEY` is not set in `.env`, authentication is skipped.
+
 ### POST /v1/analyse
 
 `Content-Type: multipart/form-data`
@@ -95,9 +78,9 @@ X-API-Key: <your API_KEY value>
 | Field | Type | Required | Notes |
 |---|---|---|---|
 | `submission_id` | string | Yes | Unique identifier for this submission |
-| `entity_type` | string | Yes | Must be `"individual"` |
 | `submitted_at` | string | Yes | ISO 8601 datetime |
-| `files[]` | file(s) | Yes | PDF, JPEG, or PNG; max 10MB each |
+| `entities` | JSON string | Yes | Array of `{ entity_id, entity_type }` objects. Only `"individual"` is supported. |
+| `files[entity_id][]` | file(s) | Yes | One or more files per entity. PDF, JPEG, or PNG; max 10MB each. |
 
 **Success** — `200 OK`: Raw JSON matching the `AnalysisOutput` schema.
 
@@ -106,25 +89,31 @@ X-API-Key: <your API_KEY value>
 | HTTP | Error code | Meaning |
 |---|---|---|
 | 401 | `UNAUTHORIZED` | Missing or invalid API key |
-| 400 | `INVALID_INPUT` | Missing required field or invalid `entity_type` |
+| 400 | `INVALID_INPUT` | Missing required field, malformed `entities`, or unknown `entity_id` in file field |
 | 400 | `UNSUPPORTED_DOCUMENT_TYPE` | File type not PDF/JPG/PNG |
 | 413 | `FILE_TOO_LARGE` | File exceeds 10MB |
-| 422 | `INSUFFICIENT_DOCUMENTS` | No files submitted |
-| 500 | `REDACTION_FAILED` | Presidio error — safe to retry |
+| 422 | `INSUFFICIENT_DOCUMENTS` | No files submitted for an entity |
 | 500 | `ANALYSIS_FAILED` | Claude API error or invalid JSON response — safe to retry |
-| 503 | `SERVICE_UNAVAILABLE` | Unexpected failure |
 
 ### GET /health
 
-Returns `200` always. Check `services` fields for sidecar health.
+Returns `200 { "status": "ok" }` always.
 
 ## Architecture
 
 ```
 Client → proxy (Express)
-           ├── sanitise.ts → presidio-analyzer  (text PDFs)
-           │              → presidio-image-redactor (images / scanned PDFs)
-           └── analyse.ts  → Claude API (claude-sonnet-4-6)
+           ├── filesApi.ts  → Anthropic Files API  (upload documents)
+           ├── analyse.ts   → Claude API (claude-sonnet-4-6)
+           └── filesApi.ts  → Anthropic Files API  (delete after analysis)
 ```
 
-The proxy never writes files to disk — all buffers are handled in memory via Multer's `memoryStorage`.
+Files are uploaded to the Anthropic Files API before the Claude call, referenced by `file_id` in message content blocks, then deleted in the `finally` block regardless of outcome. Multiple entities in a submission are analysed in parallel.
+
+## ENV vars
+
+| Variable | Default | Notes |
+|---|---|---|
+| `ANTHROPIC_API_KEY` | — | Required |
+| `API_KEY` | — | If set, enables `X-API-Key` authentication |
+| `PORT` | `3000` | Proxy listen port |
