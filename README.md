@@ -61,6 +61,8 @@ podman-compose down
 
 ## API Reference
 
+Full machine-readable spec: [`openapi.yaml`](openapi.yaml)
+
 ### Authentication
 
 All requests to `/v1/analyse` require the header:

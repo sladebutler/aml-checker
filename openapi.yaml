@@ -1,0 +1,312 @@
+openapi: 3.1.0
+info:
+  title: AML Checker
+  description: >
+    NZ AML/CFT document checking proxy. Accepts identity and address documents,
+    analyses them against NZ AML/CFT Act 2009 CDD requirements via Claude, and
+    returns structured compliance results.
+  version: 1.0.0
+
+servers:
+  - url: http://localhost:3000
+    description: Local development
+
+security:
+  - ApiKeyAuth: []
+
+paths:
+  /health:
+    get:
+      operationId: getHealth
+      summary: Health check
+      description: Returns 200 when the proxy is running. No authentication required.
+      security: []
+      responses:
+        '200':
+          description: Service is up
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status]
+                properties:
+                  status:
+                    type: string
+                    enum: [ok]
+              example:
+                status: ok
+
+  /v1/analyse:
+    post:
+      operationId: analyse
+      summary: Analyse identity and address documents
+      description: >
+        Upload one or more documents per entity. Documents are passed to Claude
+        via the Anthropic Files API and assessed for NZ AML/CFT CDD compliance.
+        Files are deleted from the Files API immediately after analysis regardless
+        of outcome.
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required:
+                - submission_id
+                - submitted_at
+                - entities
+              properties:
+                submission_id:
+                  type: string
+                  description: Unique identifier for this submission.
+                  example: sub-2026-001
+                submitted_at:
+                  type: string
+                  format: date-time
+                  description: >
+                    ISO 8601 timestamp of submission. Used as the authoritative
+                    "today" for all date comparisons (expiry, recency).
+                  example: '2026-04-27T09:00:00Z'
+                entities:
+                  type: string
+                  description: >
+                    JSON-encoded array of entity descriptors. Each entry must
+                    include an `entity_id` (used to key the corresponding file
+                    fields) and `entity_type` (only `"individual"` is supported).
+                  example: '[{"entity_id":"p1","entity_type":"individual"}]'
+              additionalProperties:
+                description: >
+                  Files for each entity are submitted as `files[entity_id][]`
+                  fields (one field per file). The `entity_id` must match an
+                  entry in the `entities` array. Accepted types: PDF, JPEG, PNG.
+                  Maximum 10 MB per file.
+            encoding:
+              entities:
+                contentType: application/json
+
+      responses:
+        '200':
+          description: Analysis complete
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AnalysisOutput'
+
+        '400':
+          description: Invalid request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                missing_field:
+                  summary: Missing required field
+                  value:
+                    error: INVALID_INPUT
+                    message: 'Missing required field: submission_id'
+                bad_entities:
+                  summary: Malformed entities JSON
+                  value:
+                    error: INVALID_INPUT
+                    message: entities must be a valid JSON array
+                    submission_id: sub-2026-001
+                unsupported_type:
+                  summary: Unsupported file type
+                  value:
+                    error: UNSUPPORTED_DOCUMENT_TYPE
+                    message: 'File "document.docx" has unsupported type: application/vnd.openxmlformats-officedocument.wordprocessingml.document. Allowed: PDF, JPEG, PNG'
+                    submission_id: sub-2026-001
+
+        '401':
+          description: Missing or invalid API key
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              example:
+                error: UNAUTHORIZED
+                message: Missing or invalid API key
+
+        '413':
+          description: File exceeds 10 MB limit
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              example:
+                error: FILE_TOO_LARGE
+                message: 'File "passport.pdf" exceeds the 10MB limit'
+                submission_id: sub-2026-001
+
+        '422':
+          description: No files submitted for an entity
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              example:
+                error: INSUFFICIENT_DOCUMENTS
+                message: 'No files submitted for entity: "p1"'
+                submission_id: sub-2026-001
+
+        '500':
+          description: Claude API error or invalid response — safe to retry
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              example:
+                error: ANALYSIS_FAILED
+                message: Analysis failed. Safe to retry.
+                submission_id: sub-2026-001
+
+components:
+  securitySchemes:
+    ApiKeyAuth:
+      type: apiKey
+      in: header
+      name: X-API-Key
+      description: >
+        Required when `API_KEY` is set in the proxy environment. If `API_KEY`
+        is not configured, authentication is skipped.
+
+  schemas:
+    OverallStatus:
+      type: string
+      enum: [PASS, FAIL, REVIEW_REQUIRED]
+      description: >
+        `PASS` — all checks passed with no flags.
+        `REVIEW_REQUIRED` — no failures but at least one check requires officer review.
+        `FAIL` — one or more checks failed.
+
+    CheckStatus:
+      type: string
+      enum: [PASS, FAIL, FLAG, SKIPPED]
+
+    DocumentType:
+      type: string
+      enum:
+        - PASSPORT
+        - NZ_DRIVER_LICENCE
+        - NZ_FIREARMS_LICENCE
+        - UTILITY_BILL
+        - BANK_STATEMENT
+        - GOVERNMENT_STATEMENT
+        - UNKNOWN
+
+    DocumentInventoryItem:
+      type: object
+      required: [filename, type_identified, status]
+      properties:
+        filename:
+          type: string
+          description: Original filename as submitted.
+        type_identified:
+          $ref: '#/components/schemas/DocumentType'
+        status:
+          $ref: '#/components/schemas/CheckStatus'
+          description: >
+            Document-level outcome only. Submission-level concerns (e.g. name
+            consistency) do not affect individual document statuses.
+
+    Check:
+      type: object
+      required: [name, status, detail]
+      properties:
+        name:
+          type: string
+          enum:
+            - photo_id_type
+            - photo_id_expiry
+            - proof_of_address_type
+            - proof_of_address_recency
+            - name_consistency
+            - missing_documents
+        status:
+          $ref: '#/components/schemas/CheckStatus'
+        detail:
+          type: string
+          description: Brief human-readable result for this check.
+
+    EntityResult:
+      type: object
+      required: [entity_id, overall_status, document_inventory, checks, flags]
+      properties:
+        entity_id:
+          type: string
+        overall_status:
+          $ref: '#/components/schemas/OverallStatus'
+        document_inventory:
+          type: array
+          items:
+            $ref: '#/components/schemas/DocumentInventoryItem'
+        checks:
+          type: array
+          items:
+            $ref: '#/components/schemas/Check'
+          description: >
+            Always contains exactly six checks: photo_id_type, photo_id_expiry,
+            proof_of_address_type, proof_of_address_recency, name_consistency,
+            missing_documents. Checks that do not apply have status SKIPPED.
+        flags:
+          type: array
+          items:
+            type: string
+          description: >
+            Items requiring officer (OS) attention. Empty array when no flags.
+
+    AnalysisOutput:
+      type: object
+      required:
+        - submission_id
+        - overall_status
+        - entities
+        - manual_checks
+        - processed_at
+      properties:
+        submission_id:
+          type: string
+        overall_status:
+          $ref: '#/components/schemas/OverallStatus'
+          description: >
+            Derived from entity results. FAIL if any entity is FAIL;
+            REVIEW_REQUIRED if any entity is REVIEW_REQUIRED; otherwise PASS.
+        entities:
+          type: array
+          items:
+            $ref: '#/components/schemas/EntityResult'
+        manual_checks:
+          type: array
+          items:
+            type: string
+          description: >
+            Checks that require human action regardless of automated results.
+            Always present with the same three items.
+          example:
+            - 'Photo match: Confirm the photo on the ID matches the client in person or via video call'
+            - 'PEPs and sanctions screening: Search client name against NZ Police, UN, OFAC, and EU sanctions lists'
+            - 'Source of funds: For higher-risk transactions, confirm source of funds is consistent with client profile'
+        processed_at:
+          type: string
+          format: date-time
+          description: ISO 8601 timestamp of when analysis completed.
+
+    ErrorResponse:
+      type: object
+      required: [error, message]
+      properties:
+        error:
+          type: string
+          enum:
+            - UNAUTHORIZED
+            - INVALID_INPUT
+            - UNSUPPORTED_DOCUMENT_TYPE
+            - FILE_TOO_LARGE
+            - INSUFFICIENT_DOCUMENTS
+            - ANALYSIS_FAILED
+            - SERVICE_UNAVAILABLE
+        message:
+          type: string
+        submission_id:
+          type: string
+          description: Echoed from the request when available.
